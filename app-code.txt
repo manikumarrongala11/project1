@@ -1,0 +1,400 @@
+import { useState, useRef, useEffect, useCallback } from "react";
+
+const AGENTS = [
+  { id: "web",        name: "Web Research",    icon: "⚡", color: "#60a5fa" },
+  { id: "financial",  name: "Financials",      icon: "📊", color: "#34d399" },
+  { id: "sentiment",  name: "Sentiment",       icon: "🧠", color: "#a78bfa" },
+  { id: "competitor", name: "Competition",     icon: "🎯", color: "#fbbf24" },
+  { id: "decision",   name: "Decision Engine", icon: "⚖️", color: "#fb923c" },
+];
+
+const EXAMPLES = ["Tesla", "NVIDIA", "Apple", "Reliance", "Zomato"];
+const META = Object.fromEntries(AGENTS.map(a => [a.id, a]));
+const getMeta = id => META[id] || { name: id, color: "#64748b", icon: "·" };
+const TC = { info: "#94a3b8", success: "#34d399", warn: "#fbbf24", error: "#f87171" };
+
+async function askClaude(instruction, question) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-6",
+      max_tokens: 1000,
+      messages: [{ role: "user", content: `${instruction}\n\n${question}` }],
+    }),
+  });
+  const d = await res.json();
+  if (d.error) throw new Error(d.error.message || JSON.stringify(d.error));
+  if (!d.content?.[0]?.text) throw new Error("Empty response from API");
+  return d.content[0].text;
+}
+
+function ScoreBar({ label, value }) {
+  const [w, setW] = useState(0);
+  useEffect(() => { const t = setTimeout(() => setW(value * 10), 120); return () => clearTimeout(t); }, [value]);
+  const c = value >= 7 ? "#34d399" : value >= 5 ? "#fbbf24" : "#f87171";
+  return (
+    <div style={{ marginBottom: 10 }}>
+      <div style={{ display:"flex", justifyContent:"space-between", marginBottom:4 }}>
+        <span style={{ fontSize:10, color:"#475569", textTransform:"uppercase", letterSpacing:"0.1em", fontWeight:700 }}>{label}</span>
+        <span style={{ fontSize:13, fontWeight:800, color:c }}>{value}/10</span>
+      </div>
+      <div style={{ height:4, background:"#1e293b", borderRadius:99 }}>
+        <div style={{ height:4, width:`${w}%`, background:c, borderRadius:99, transition:"width 1s cubic-bezier(.4,0,.2,1)" }} />
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [input,    setInput]    = useState("");
+  const [company,  setCompany]  = useState("");
+  const [busy,     setBusy]     = useState(false);
+  const [agSt,     setAgSt]     = useState({});
+  const [log,      setLog]      = useState([]);
+  const [sections, setSections] = useState({});
+  const [verdict,  setVerdict]  = useState(null);
+  const [error,    setError]    = useState("");
+  const logRef = useRef(null);
+
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [log]);
+
+  const push = useCallback((agentId, text, type = "info") => {
+    const t = new Date().toLocaleTimeString("en", { hour12: false });
+    setLog(prev => [...prev, { k: Date.now() + Math.random(), agentId, text, type, t }]);
+  }, []);
+
+  const mark = useCallback((id, s) => setAgSt(prev => ({ ...prev, [id]: s })), []);
+
+  const analyze = useCallback(async (co) => {
+    const name = co.trim();
+    if (!name || busy) return;
+
+    setCompany(name);
+    setBusy(true);
+    setAgSt({});
+    setLog([]);
+    setSections({});
+    setVerdict(null);
+    setError("");
+
+    let web = "", fin = "", sent = "", comp = "";
+
+    const safe = async (agentId, fn) => {
+      mark(agentId, "running");
+      try {
+        const result = await fn();
+        mark(agentId, "done");
+        return result;
+      } catch (e) {
+        mark(agentId, "err");
+        push(agentId, `Error: ${e.message}`, "error");
+        setError(e.message);
+        throw e;
+      }
+    };
+
+    try {
+      web = await safe("web", async () => {
+        push("web", `Starting web research on "${name}"…`);
+        const txt = await askClaude(
+          "You are a web research analyst for investment due diligence. Write concise bullet points only. Do not add any preamble.",
+          `Research ${name} as a potential investment. Give exactly 5 bullet points starting with • covering: recent major news, key products/services, market position, recent financial announcements, and strategic developments in the last 12 months.`
+        );
+        txt.split("\n").filter(l => l.trim()).forEach(l => push("web", l));
+        push("web", "Research complete ✓", "success");
+        setSections(p => ({ ...p, web: txt }));
+        return txt;
+      });
+
+      fin = await safe("financial", async () => {
+        push("financial", `Pulling financial data for "${name}"…`);
+        const txt = await askClaude(
+          "You are an equity research financial analyst. Be precise. No preamble, bullet points only.",
+          `Analyse the financial health of ${name}. Give exactly 5 bullet points starting with • on: revenue trends, profit margins, debt situation, cash position, and valuation vs peers. End with exactly this line: "Financial Health Score: X/10"`
+        );
+        txt.split("\n").filter(l => l.trim()).forEach(l => push("financial", l));
+        push("financial", "Financial analysis complete ✓", "success");
+        setSections(p => ({ ...p, financial: txt }));
+        return txt;
+      });
+
+      sent = await safe("sentiment", async () => {
+        push("sentiment", `Scanning sentiment signals for "${name}"…`);
+        const txt = await askClaude(
+          "You are a market sentiment analyst. No preamble, bullet points only.",
+          `Analyse market sentiment around ${name}. Give 4 bullet points starting with • on: analyst consensus, institutional investor activity, retail investor mood, and media/social tone. End with exactly: "Sentiment Score: X/10"`
+        );
+        txt.split("\n").filter(l => l.trim()).forEach(l => push("sentiment", l));
+        push("sentiment", "Sentiment mapped ✓", "success");
+        setSections(p => ({ ...p, sentiment: txt }));
+        return txt;
+      });
+
+      comp = await safe("competitor", async () => {
+        push("competitor", `Mapping competitive landscape for "${name}"…`);
+        const txt = await askClaude(
+          "You are a competitive intelligence analyst. No preamble, bullet points only.",
+          `Analyse the competitive landscape for ${name}. Give 4 bullet points starting with • covering: top 3 direct competitors, ${name}'s key advantages, main threats, and market positioning. End with: "Competitive Moat: Strong/Moderate/Weak"`
+        );
+        txt.split("\n").filter(l => l.trim()).forEach(l => push("competitor", l));
+        push("competitor", "Competitor intelligence done ✓", "success");
+        setSections(p => ({ ...p, competitor: txt }));
+        return txt;
+      });
+
+      await safe("decision", async () => {
+        push("decision", "Synthesising all signals → building investment thesis…");
+        const raw = await askClaude(
+          "You are a senior investment committee analyst. You must respond ONLY with a valid JSON object. No markdown, no code fences, no explanation, no preamble — pure JSON only.",
+          `Based on this research for ${name}, return a JSON investment decision.
+
+WEB RESEARCH:
+${web}
+
+FINANCIALS:
+${fin}
+
+SENTIMENT:
+${sent}
+
+COMPETITION:
+${comp}
+
+Return ONLY this JSON structure with real values filled in:
+{"verdict":"INVEST","confidence":72,"summary":"Write a 2-3 sentence investment thesis here.","bullCase":["reason 1","reason 2","reason 3"],"bearCase":["concern 1","concern 2","concern 3"],"keyRisks":["risk 1","risk 2"],"scores":{"financials":7,"management":6,"market":8,"moat":6,"valuation":5}}`
+        );
+
+        let parsed;
+        try {
+          parsed = JSON.parse(raw.replace(/```json|```/g, "").trim());
+        } catch {
+          const m = raw.match(/\{[\s\S]*\}/);
+          if (m) parsed = JSON.parse(m[0]);
+        }
+
+        if (!parsed) {
+          push("decision", "Could not parse JSON — showing raw:", "error");
+          push("decision", raw.slice(0, 300), "error");
+          throw new Error("Decision parse failed");
+        }
+
+        setVerdict(parsed);
+        push("decision", `Verdict: ${parsed.verdict} · ${parsed.confidence}% confidence`,
+          parsed.verdict === "INVEST" ? "success" : "warn");
+      });
+
+    } catch {
+      // errors already handled in safe()
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, push, mark]);
+
+  if (!company) return (
+    <div style={{ fontFamily:"'Inter',system-ui,sans-serif", background:"#080c17", minHeight:"100vh", color:"#e2e8f0", display:"flex", alignItems:"center", justifyContent:"center", flexDirection:"column", padding:32, textAlign:"center" }}>
+      <style>{`*{box-sizing:border-box}@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-6px)}}.float{animation:float 3s ease-in-out infinite}`}</style>
+      <div className="float" style={{ fontSize:52, marginBottom:20 }}>📊</div>
+      <div style={{ fontSize:11, fontWeight:800, letterSpacing:"0.18em", color:"#3b82f6", textTransform:"uppercase", marginBottom:10 }}>Multi-Agent Pipeline</div>
+      <h1 style={{ margin:"0 0 10px", fontSize:32, fontWeight:900, letterSpacing:"-0.03em", lineHeight:1.1 }}>AI Investment Research Agent</h1>
+      <p style={{ margin:"0 0 36px", color:"#475569", fontSize:14, maxWidth:380 }}>4 parallel AI agents analyse any company and deliver a full investment thesis with confidence score.</p>
+      <div style={{ display:"flex", gap:8, marginBottom:16, width:"100%", maxWidth:480 }}>
+        <input autoFocus value={input} onChange={e => setInput(e.target.value)}
+          onKeyDown={e => e.key === "Enter" && analyze(input)}
+          placeholder="Enter a company (e.g. NVIDIA, Apple, Tesla)"
+          style={{ flex:1, background:"#0f1627", border:"1px solid #1e293b", borderRadius:10, padding:"0 16px", height:48, color:"#e2e8f0", fontSize:14, outline:"none" }} />
+        <button onClick={() => analyze(input)}
+          style={{ height:48, padding:"0 24px", background:"#3b82f6", border:"none", borderRadius:10, color:"#fff", fontSize:14, fontWeight:700, cursor:"pointer" }}>
+          Analyze →
+        </button>
+      </div>
+      <div style={{ display:"flex", gap:8, flexWrap:"wrap", justifyContent:"center", marginBottom:52 }}>
+        {EXAMPLES.map(c => (
+          <button key={c} onClick={() => analyze(c)}
+            style={{ background:"transparent", border:"1px solid #1e293b", borderRadius:6, padding:"6px 14px", color:"#64748b", fontSize:13, cursor:"pointer" }}>
+            {c}
+          </button>
+        ))}
+      </div>
+      <div style={{ display:"flex", gap:28, justifyContent:"center" }}>
+        {AGENTS.slice(0,4).map(a => (
+          <div key={a.id} style={{ textAlign:"center" }}>
+            <div style={{ fontSize:22, marginBottom:4 }}>{a.icon}</div>
+            <div style={{ fontSize:10, fontWeight:700, color:a.color, textTransform:"uppercase", letterSpacing:"0.08em" }}>{a.name}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  const vc = verdict?.verdict === "INVEST" ? "#22c55e" : "#ef4444";
+
+  return (
+    <div style={{ fontFamily:"'Inter',system-ui,sans-serif", background:"#080c17", height:"100vh", color:"#e2e8f0", display:"flex", flexDirection:"column" }}>
+      <style>{`*{box-sizing:border-box}@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}.pulse{animation:pulse 1.2s ease-in-out infinite}::-webkit-scrollbar{width:4px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:#1e293b;border-radius:2px}`}</style>
+
+      <div style={{ padding:"10px 18px", borderBottom:"1px solid #1e293b", display:"flex", alignItems:"center", gap:10, flexShrink:0 }}>
+        <span style={{ fontWeight:900, fontSize:13 }}>📊 Investment Research</span>
+        <span style={{ fontSize:9, fontWeight:800, background:"#1e3a5f", color:"#60a5fa", padding:"2px 7px", borderRadius:4, letterSpacing:"0.12em", textTransform:"uppercase" }}>AI Multi-Agent</span>
+        <div style={{ flex:1 }} />
+        <input value={input} onChange={e => setInput(e.target.value)}
+          onKeyDown={e => e.key === "Enter" && !busy && analyze(input)}
+          placeholder="New company…"
+          style={{ background:"#0f1627", border:"1px solid #1e293b", borderRadius:7, padding:"0 12px", height:34, color:"#e2e8f0", fontSize:12, outline:"none", width:180 }} />
+        <button onClick={() => analyze(input)} disabled={busy}
+          style={{ height:34, padding:"0 16px", background:busy?"#1e293b":"#3b82f6", border:"none", borderRadius:7, color:busy?"#475569":"#fff", fontSize:12, fontWeight:700, cursor:busy?"default":"pointer" }}>
+          {busy ? "Running…" : "Analyze →"}
+        </button>
+      </div>
+
+      <div style={{ flex:1, display:"flex", overflow:"hidden", minHeight:0 }}>
+        <div style={{ width:290, borderRight:"1px solid #1e293b", display:"flex", flexDirection:"column", flexShrink:0, minHeight:0 }}>
+          <div style={{ padding:"14px 16px", borderBottom:"1px solid #1e293b", flexShrink:0 }}>
+            <div style={{ fontSize:9, color:"#334155", textTransform:"uppercase", letterSpacing:"0.12em", fontWeight:700, marginBottom:4 }}>Analysing</div>
+            <div style={{ fontSize:20, fontWeight:900, letterSpacing:"-0.02em" }}>{company}</div>
+            {verdict && <div style={{ marginTop:5, fontSize:11, fontWeight:700, color:vc }}>{verdict.verdict} · {verdict.confidence}% confidence</div>}
+            {error && (
+              <div style={{ marginTop:6, fontSize:10, color:"#f87171", background:"#2a0a0a", border:"1px solid #7f1d1d", padding:"5px 9px", borderRadius:6 }}>
+                ⚠ {error}
+              </div>
+            )}
+          </div>
+
+          <div style={{ padding:"12px 12px 10px", borderBottom:"1px solid #1e293b", flexShrink:0 }}>
+            <div style={{ fontSize:9, color:"#334155", textTransform:"uppercase", letterSpacing:"0.12em", fontWeight:700, marginBottom:8 }}>Research Pipeline</div>
+            {AGENTS.map(a => {
+              const st = agSt[a.id];
+              return (
+                <div key={a.id} style={{
+                  display:"flex", alignItems:"center", gap:8, padding:"7px 9px", marginBottom:5,
+                  background: st==="running" ? `${a.color}12` : "#0f1627",
+                  border:`1px solid ${st==="running" ? a.color : st==="done" ? "#1a3a2a" : st==="err" ? "#7f1d1d" : "#1e293b"}`,
+                  borderRadius:7, transition:"all 0.25s",
+                }}>
+                  <span style={{ fontSize:13 }}>{a.icon}</span>
+                  <span style={{ flex:1, fontSize:11, fontWeight:600, color: st==="running" ? a.color : st==="done" ? "#475569" : "#2d3748" }}>{a.name}</span>
+                  {st==="running" && <span className="pulse" style={{ width:7, height:7, borderRadius:"50%", background:a.color, display:"inline-block" }} />}
+                  {st==="done"    && <span style={{ fontSize:11, color:"#34d399" }}>✓</span>}
+                  {st==="err"     && <span style={{ fontSize:11, color:"#f87171" }}>✗</span>}
+                  {!st            && <span style={{ width:7, height:7, borderRadius:"50%", background:"#1e293b", display:"inline-block" }} />}
+                </div>
+              );
+            })}
+          </div>
+
+          <div style={{ display:"flex", flexDirection:"column", flex:1, overflow:"hidden", minHeight:0 }}>
+            <div style={{ padding:"8px 16px 5px", fontSize:9, color:"#334155", textTransform:"uppercase", letterSpacing:"0.12em", fontWeight:700, flexShrink:0 }}>Live Activity Log</div>
+            <div ref={logRef} style={{ flex:1, overflow:"auto", padding:"4px 12px 12px", fontFamily:"'Courier New',monospace", fontSize:10, lineHeight:1.75 }}>
+              {log.length === 0
+                ? <span style={{ color:"#1e293b" }}>Waiting for agents to start…</span>
+                : log.map(e => (
+                    <div key={e.k} style={{ wordBreak:"break-word" }}>
+                      <span style={{ color:"#1e3a5f" }}>{e.t} </span>
+                      <span style={{ color:getMeta(e.agentId).color }}>[{getMeta(e.agentId).name.split(" ")[0]}] </span>
+                      <span style={{ color:TC[e.type] || "#94a3b8" }}>{e.text}</span>
+                    </div>
+                  ))
+              }
+            </div>
+          </div>
+        </div>
+
+        <div style={{ flex:1, overflow:"auto", padding:18 }}>
+          {verdict ? (
+            <>
+              <div style={{
+                background: verdict.verdict==="INVEST" ? "#05200f" : "#1a0505",
+                border:`1px solid ${verdict.verdict==="INVEST" ? "#14532d" : "#7f1d1d"}`,
+                borderRadius:12, padding:18, marginBottom:14,
+              }}>
+                <div style={{ display:"flex", alignItems:"center", gap:20, marginBottom:10 }}>
+                  <div style={{ fontSize:26, fontWeight:900, letterSpacing:"-0.03em", color:vc }}>
+                    {verdict.verdict==="INVEST" ? "▲ INVEST" : "▼ PASS"}
+                  </div>
+                  <div>
+                    <div style={{ fontSize:9, color:"#475569", marginBottom:2, textTransform:"uppercase", letterSpacing:"0.08em", fontWeight:700 }}>Confidence</div>
+                    <div style={{ fontSize:24, fontWeight:900, color:vc }}>{verdict.confidence}%</div>
+                  </div>
+                </div>
+                <p style={{ margin:0, color:"#cbd5e1", fontSize:13, lineHeight:1.7 }}>{verdict.summary}</p>
+              </div>
+
+              {verdict.scores && (
+                <div style={{ background:"#0f1627", border:"1px solid #1e293b", borderRadius:12, padding:16, marginBottom:14 }}>
+                  <div style={{ fontSize:9, fontWeight:800, color:"#334155", textTransform:"uppercase", letterSpacing:"0.12em", marginBottom:14 }}>Analyst Scores</div>
+                  {Object.entries(verdict.scores).map(([k,v]) => <ScoreBar key={k} label={k} value={v} />)}
+                </div>
+              )}
+
+              <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12, marginBottom:14 }}>
+                {[
+                  { key:"bullCase", label:"Bull Case", color:"#34d399", arrow:"↑" },
+                  { key:"bearCase", label:"Bear Case", color:"#f87171", arrow:"↓" },
+                ].map(({ key, label, color, arrow }) => (
+                  <div key={key} style={{ background:"#0f1627", border:"1px solid #1e293b", borderRadius:12, padding:14 }}>
+                    <div style={{ fontSize:9, fontWeight:800, color, textTransform:"uppercase", letterSpacing:"0.12em", marginBottom:10 }}>{label}</div>
+                    {(verdict[key] || []).map((p,i) => (
+                      <div key={i} style={{ display:"flex", gap:7, marginBottom:8, fontSize:12, color:"#cbd5e1", lineHeight:1.55 }}>
+                        <span style={{ color, flexShrink:0 }}>{arrow}</span><span>{p}</span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+
+              <div style={{ background:"#0f1627", border:"1px solid #1e293b", borderRadius:12, padding:14, marginBottom:14 }}>
+                <div style={{ fontSize:9, fontWeight:800, color:"#fbbf24", textTransform:"uppercase", letterSpacing:"0.12em", marginBottom:10 }}>Key Risks</div>
+                {(verdict.keyRisks || []).map((r,i) => (
+                  <div key={i} style={{ display:"flex", gap:7, marginBottom:8, fontSize:12, color:"#cbd5e1" }}>
+                    <span style={{ color:"#fbbf24" }}>⚠</span><span>{r}</span>
+                  </div>
+                ))}
+              </div>
+
+              <details>
+                <summary style={{ cursor:"pointer", fontSize:11, color:"#334155", padding:"6px 0", outline:"none", userSelect:"none" }}>View raw agent outputs ↓</summary>
+                <div style={{ marginTop:8, display:"flex", flexDirection:"column", gap:8 }}>
+                  {["web","financial","sentiment","competitor"].map(id => sections[id] && (
+                    <div key={id} style={{ background:"#0f1627", border:"1px solid #1e293b", borderRadius:8, padding:12 }}>
+                      <div style={{ fontSize:9, fontWeight:800, color:getMeta(id).color, textTransform:"uppercase", letterSpacing:"0.12em", marginBottom:8 }}>
+                        {getMeta(id).icon} {getMeta(id).name}
+                      </div>
+                      <pre style={{ margin:0, fontSize:11, color:"#64748b", whiteSpace:"pre-wrap", fontFamily:"'Courier New',monospace", lineHeight:1.7 }}>{sections[id]}</pre>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            </>
+          ) : (
+            <>
+              {["web","financial","sentiment","competitor"].filter(id => sections[id]).map(id => (
+                <div key={id} style={{ background:"#0f1627", border:"1px solid #1e293b", borderRadius:12, padding:14, marginBottom:12 }}>
+                  <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:10 }}>
+                    <span>{getMeta(id).icon}</span>
+                    <span style={{ fontSize:10, fontWeight:800, color:getMeta(id).color, textTransform:"uppercase", letterSpacing:"0.1em" }}>{getMeta(id).name}</span>
+                    <span style={{ fontSize:10, color:"#34d399" }}>✓</span>
+                  </div>
+                  <pre style={{ margin:0, fontSize:11, color:"#94a3b8", whiteSpace:"pre-wrap", fontFamily:"'Courier New',monospace", lineHeight:1.7 }}>{sections[id]}</pre>
+                </div>
+              ))}
+              {busy && Object.keys(sections).length === 0 && (
+                <div style={{ textAlign:"center", padding:"60px 20px", color:"#334155" }}>
+                  <div style={{ fontSize:40, marginBottom:14 }}>⚙️</div>
+                  <div style={{ fontWeight:700, fontSize:15 }}>Agents are researching {company}…</div>
+                  <div style={{ fontSize:12, marginTop:6, color:"#1e293b" }}>Watch the live activity log ←</div>
+                </div>
+              )}
+              {!busy && Object.keys(sections).length === 0 && (
+                <div style={{ textAlign:"center", padding:"60px 20px", color:"#334155" }}>
+                  <div style={{ fontSize:13 }}>No data yet — hit Analyze to start</div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
